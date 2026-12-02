@@ -295,7 +295,162 @@ def recover_screen() -> dict:
         }
 
 
+def _find_cue_or_404(conn: sqlite3.Connection, cue_no: str) -> sqlite3.Row:
+    cue = conn.execute("SELECT * FROM cue WHERE cue_no = ?", (cue_no,)).fetchone()
+    if cue is None:
+        raise HTTPException(
+            status_code=404, detail=f"字幕编号不存在: {cue_no}"
+        )
+    return cue
+
+
+def _ticket_out(conn: sqlite3.Connection, row: sqlite3.Row) -> dict:
+    """勘误单视图：open 时给已核区间快照，issued 时附最终回单号。"""
+    checked = json.loads(row["checked_intervals"])
+    out = {
+        "correction_no": row["correction_no"],
+        "cue_no": row["cue_no"],
+        "new_text": row["new_text"],
+        "status": row["status"],
+        "anchored_version_no": int(row["anchored_version_no"]),
+        "anchored_text": row["anchored_text"],
+        "check_clock_ms": int(row["check_clock_ms"]),
+        "checked_intervals": checked,
+        "checked_total_ms": int(row["checked_total_ms"]),
+        "issued_correction_no": row["issued_correction_no"],
+        "created_at": row["created_at"],
+        "issued_at": row["issued_at"],
+    }
+    if row["status"] == "issued":
+        corr = conn.execute(
+            "SELECT replaced_version_no, replaced_text, new_version_no, "
+            "clock_ms, masked, total_displayed_ms, response_json "
+            "FROM correction WHERE correction_no = ?",
+            (row["correction_no"],),
+        ).fetchone()
+        if corr is not None:
+            receipt = json.loads(corr["response_json"])
+            out.update(
+                {
+                    "replaced_version_no": int(corr["replaced_version_no"]),
+                    "replaced_text": corr["replaced_text"],
+                    "new_version_no": int(corr["new_version_no"]),
+                    "displayed_intervals": receipt["displayed_intervals"],
+                    "displayed_total_ms": int(corr["total_displayed_ms"]),
+                    "clock_ms_at_issue": int(corr["clock_ms"]),
+                    "masked_at_issue": bool(corr["masked"]),
+                }
+            )
+    return out
+
+
+def _commit_correction(
+    conn: sqlite3.Connection,
+    *,
+    correction_no: str,
+    cue: sqlite3.Row,
+    replaced: sqlite3.Row,
+    new_text: str,
+    intervals: list[dict],
+) -> dict:
+    """在当前事务内原子落库“改词 + 回单”，并返回回单。
+
+    更正事件、新版本、回单主表、回单区间、运行态水位在同一事务提交；
+    任一步失败整体回滚——写入失败时改词与回单都不落库。
+    """
+    state = _state(conn)
+    clock = int(state["clock_ms"])
+    new_version_no = int(replaced["version_no"]) + 1
+
+    seq = conn.execute(
+        "INSERT INTO op_event (kind, clock_ms, detail) VALUES ('correct', ?, ?)",
+        (
+            clock,
+            json.dumps(
+                {
+                    "cue_no": cue["cue_no"],
+                    "cue_id": cue["id"],
+                    "correction_no": correction_no,
+                    "replaced_version_no": replaced["version_no"],
+                    "new_version_no": new_version_no,
+                    "new_text": new_text,
+                },
+                ensure_ascii=False,
+            ),
+        ),
+    ).lastrowid
+
+    total_ms = sum(i["end_ms"] - i["start_ms"] for i in intervals)
+    receipt = {
+        "correction_no": correction_no,
+        "cue_no": cue["cue_no"],
+        "cue_id": cue["id"],
+        "replaced_version_no": int(replaced["version_no"]),
+        "replaced_text": replaced["text"],
+        "new_version_no": new_version_no,
+        "new_text": new_text,
+        "clock_ms_at_correction": clock,
+        "masked_at_correction": bool(state["masked"]),
+        "displayed_intervals": intervals,
+        "displayed_total_ms": total_ms,
+        "replayed": False,
+    }
+
+    conn.execute(
+        """
+        INSERT INTO correction (
+            correction_no, cue_no, cue_id, new_text,
+            replaced_version_no, replaced_text, new_version_no,
+            seq, clock_ms, masked, total_displayed_ms, response_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            correction_no,
+            cue["cue_no"],
+            cue["id"],
+            new_text,
+            int(replaced["version_no"]),
+            replaced["text"],
+            new_version_no,
+            seq,
+            clock,
+            1 if state["masked"] else 0,
+            total_ms,
+            json.dumps(receipt, ensure_ascii=False),
+        ),
+    )
+    for ordinal, iv in enumerate(intervals):
+        conn.execute(
+            "INSERT INTO receipt_interval (correction_no, ordinal, start_ms, end_ms) "
+            "VALUES (?, ?, ?, ?)",
+            (correction_no, ordinal, iv["start_ms"], iv["end_ms"]),
+        )
+    conn.execute(
+        "INSERT INTO cue_version (cue_id, version_no, text, correction_no, seq) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (cue["id"], new_version_no, new_text, correction_no, seq),
+    )
+    conn.execute(
+        "UPDATE runtime_state SET updated_seq = ? WHERE id = 1", (seq,)
+    )
+    return receipt
+
+
+def _latest_version(
+    conn: sqlite3.Connection, cue_id: int
+) -> sqlite3.Row:
+    return conn.execute(
+        "SELECT * FROM cue_version WHERE cue_id = ? ORDER BY version_no DESC LIMIT 1",
+        (cue_id,),
+    ).fetchone()
+
+
 def create_correction(req: CorrectionRequest) -> dict:
+    """一次性勘误（原 /api/corrections 语义，回单格式不变）。
+
+    区间计算已换成范围引擎：只读该句版本窗口、字幕区间与遮屏行，
+    不再逐次推进重放、不扫其他字幕历史。
+    """
     correction_no = req.correction_no.strip()
     cue_no = req.cue_no.strip()
     new_text = req.new_text
@@ -319,98 +474,211 @@ def create_correction(req: CorrectionRequest) -> dict:
             receipt["replayed"] = True
             return receipt
 
-        cue = conn.execute("SELECT * FROM cue WHERE cue_no = ?", (cue_no,)).fetchone()
-        if cue is None:
+        ticket = conn.execute(
+            "SELECT * FROM correction_ticket WHERE correction_no = ?",
+            (correction_no,),
+        ).fetchone()
+        if ticket is not None:
+            # 同号已开单：改词通道与开单通道共用号段，避免绕过签发流程。
             raise HTTPException(
-                status_code=404, detail=f"字幕编号不存在: {cue_no}"
+                status_code=409,
+                detail=(
+                    f"更正号 {correction_no} 已开勘误单（状态 {ticket['status']}）；"
+                    "请用签发接口 POST /api/corrections/tickets/{no}/issue 完成"
+                ),
             )
 
-        replaced = conn.execute(
-            "SELECT * FROM cue_version WHERE cue_id = ? ORDER BY version_no DESC LIMIT 1",
-            (cue["id"],),
+        cue = _find_cue_or_404(conn, cue_no)
+        replaced = _latest_version(conn, cue["id"])
+        intervals = timeline.displayed_intervals_for_version(
+            conn, cue_no, int(replaced["version_no"])
+        )
+        return _commit_correction(
+            conn,
+            correction_no=correction_no,
+            cue=cue,
+            replaced=replaced,
+            new_text=new_text,
+            intervals=intervals,
+        )
+
+
+def open_correction_ticket(req: CorrectionRequest) -> dict:
+    """开单（核对阶段）：只核这句被替换版本“可能上屏”的时段并冻结快照。
+
+    不写 ``op_event``、不产生新版本——核对期间控场的推进 / 遮屏 / 恢复照常落库；
+    已核区间以开单时钟为水位整体冻结，供签发时沿用或增量续核。
+    """
+    correction_no = req.correction_no.strip()
+    cue_no = req.cue_no.strip()
+    new_text = req.new_text
+
+    with write_tx() as conn:
+        corr = conn.execute(
+            "SELECT 1 FROM correction WHERE correction_no = ?", (correction_no,)
         ).fetchone()
+        if corr is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"更正号 {correction_no} 已签发为更正回单，不能再开单",
+            )
+        existing_ticket = conn.execute(
+            "SELECT * FROM correction_ticket WHERE correction_no = ?",
+            (correction_no,),
+        ).fetchone()
+        if existing_ticket is not None:
+            if (
+                existing_ticket["cue_no"] != cue_no
+                or existing_ticket["new_text"] != new_text
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"勘误单号 {correction_no} 已存在且请求内容不同；"
+                        "单号不可复用"
+                    ),
+                )
+            return _ticket_out(conn, existing_ticket)  # 同号同内容重开 → 原单快照
+
+        cue = _find_cue_or_404(conn, cue_no)
+        anchored = _latest_version(conn, cue["id"])
         state = _state(conn)
         clock = int(state["clock_ms"])
-        new_version_no = int(replaced["version_no"]) + 1
+        check_seq = int(state["updated_seq"])
 
-        # 先落更正事件拿到全局顺序号；回单重建以该 seq 为边界。
-        seq = conn.execute(
-            "INSERT INTO op_event (kind, clock_ms, detail) VALUES ('correct', ?, ?)",
-            (
-                clock,
-                json.dumps(
-                    {
-                        "cue_no": cue_no,
-                        "cue_id": cue["id"],
-                        "correction_no": correction_no,
-                        "replaced_version_no": replaced["version_no"],
-                        "new_version_no": new_version_no,
-                        "new_text": new_text,
-                    },
-                    ensure_ascii=False,
-                ),
-            ),
-        ).lastrowid
-
-        intervals = timeline.displayed_intervals_for_version(
-            conn, cue_no, int(replaced["version_no"]), int(seq)
+        # 范围引擎：只核该句当前版本截至开单时钟的实显区间。
+        checked = timeline.displayed_intervals_for_version(
+            conn, cue_no, int(anchored["version_no"]), until_clock=clock
         )
-        total_ms = sum(i["end_ms"] - i["start_ms"] for i in intervals)
+        checked_total = sum(i["end_ms"] - i["start_ms"] for i in checked)
 
-        receipt = {
-            "correction_no": correction_no,
-            "cue_no": cue_no,
-            "cue_id": cue["id"],
-            "replaced_version_no": int(replaced["version_no"]),
-            "replaced_text": replaced["text"],
-            "new_version_no": new_version_no,
-            "new_text": new_text,
-            "clock_ms_at_correction": clock,
-            "masked_at_correction": bool(state["masked"]),
-            "displayed_intervals": intervals,
-            "displayed_total_ms": total_ms,
-            "replayed": False,
-        }
-
-        # 改词与回单一起保存（同一事务）。
         conn.execute(
             """
-            INSERT INTO correction (
-                correction_no, cue_no, cue_id, new_text,
-                replaced_version_no, replaced_text, new_version_no,
-                seq, clock_ms, masked, total_displayed_ms, response_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO correction_ticket (
+                correction_no, cue_no, new_text, status, cue_id,
+                anchored_version_no, anchored_text,
+                check_clock_ms, check_seq, checked_intervals, checked_total_ms
+            ) VALUES (?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 correction_no,
                 cue_no,
-                cue["id"],
                 new_text,
-                int(replaced["version_no"]),
-                replaced["text"],
-                new_version_no,
-                seq,
+                cue["id"],
+                int(anchored["version_no"]),
+                anchored["text"],
                 clock,
-                1 if state["masked"] else 0,
-                total_ms,
-                json.dumps(receipt, ensure_ascii=False),
+                check_seq,
+                json.dumps(checked, ensure_ascii=False),
+                checked_total,
             ),
         )
-        for ordinal, iv in enumerate(intervals):
-            conn.execute(
-                "INSERT INTO receipt_interval (correction_no, ordinal, start_ms, end_ms) "
-                "VALUES (?, ?, ?, ?)",
-                (correction_no, ordinal, iv["start_ms"], iv["end_ms"]),
+        row = conn.execute(
+            "SELECT * FROM correction_ticket WHERE correction_no = ?",
+            (correction_no,),
+        ).fetchone()
+        return _ticket_out(conn, row)
+
+
+def issue_correction_ticket(correction_no: str) -> dict:
+    """签发：纳入核对期间新增的实显区间，改词与回单同事务生效。
+
+    * 期间只有推进 / 遮屏 / 恢复（同句无新版）：开单已核区间直接沿用，
+      仅增量核对 ``[开单时钟, 签发时钟)`` 后合并。
+    * 同句有另一张单先落库（锚定版本已不是当前版本）：按签发时实际被替换
+      的当前版本重算完整区间开单。
+    * 同号重复签发：原样返回落库回单（``replayed=true``）。
+    """
+    correction_no = correction_no.strip()
+    with write_tx() as conn:
+        ticket = conn.execute(
+            "SELECT * FROM correction_ticket WHERE correction_no = ?",
+            (correction_no,),
+        ).fetchone()
+        if ticket is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"勘误单不存在: {correction_no}（请先 POST /api/corrections/tickets 开单）",
             )
-        conn.execute(
-            "INSERT INTO cue_version (cue_id, version_no, text, correction_no, seq) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (cue["id"], new_version_no, new_text, correction_no, seq),
+        if ticket["status"] == "issued":
+            row = conn.execute(
+                "SELECT response_json FROM correction WHERE correction_no = ?",
+                (correction_no,),
+            ).fetchone()
+            receipt = json.loads(row["response_json"])
+            receipt["replayed"] = True
+            return receipt
+
+        cue = _find_cue_or_404(conn, ticket["cue_no"])
+        current = _latest_version(conn, cue["id"])
+        anchored_no = int(ticket["anchored_version_no"])
+        check_clock = int(ticket["check_clock_ms"])
+        checked = json.loads(ticket["checked_intervals"])
+
+        if int(current["version_no"]) == anchored_no:
+            # 期间没有同句改词：已核区间沿用，只补开单之后的新增实显区间。
+            added = timeline.displayed_intervals_for_version(
+                conn,
+                ticket["cue_no"],
+                anchored_no,
+                since_clock=check_clock,
+            )
+            intervals = timeline.merge_intervals(
+                [(i["start_ms"], i["end_ms"]) for i in checked]
+                + [(i["start_ms"], i["end_ms"]) for i in added]
+            )
+            replaced = current
+        else:
+            # 同句另一张单先落库：按签发时实际被替换的版本（当前最新版）开单，
+            # 该版本的生效起点本身就晚于开单时刻，全量区间即核对期间的实显。
+            replaced = current
+            intervals = timeline.displayed_intervals_for_version(
+                conn, ticket["cue_no"], int(current["version_no"])
+            )
+
+        receipt = _commit_correction(
+            conn,
+            correction_no=correction_no,
+            cue=cue,
+            replaced=replaced,
+            new_text=ticket["new_text"],
+            intervals=intervals,
         )
         conn.execute(
-            "UPDATE runtime_state SET updated_seq = ? WHERE id = 1", (seq,)
+            "UPDATE correction_ticket "
+            "SET status = 'issued', issued_correction_no = ?, "
+            "issued_at = datetime('now','localtime') "
+            "WHERE correction_no = ?",
+            (correction_no, correction_no),
         )
         return receipt
+
+
+def get_correction_ticket(correction_no: str) -> dict:
+    conn = connect()
+    try:
+        row = conn.execute(
+            "SELECT * FROM correction_ticket WHERE correction_no = ?",
+            (correction_no,),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(
+                status_code=404, detail=f"勘误单不存在: {correction_no}"
+            )
+        return _ticket_out(conn, row)
+    finally:
+        conn.close()
+
+
+def list_correction_tickets() -> list[dict]:
+    conn = connect()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM correction_ticket ORDER BY rowid"
+        ).fetchall()
+        return [_ticket_out(conn, r) for r in rows]
+    finally:
+        conn.close()
 
 
 def get_correction(correction_no: str) -> dict:

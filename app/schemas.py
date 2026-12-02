@@ -184,3 +184,38 @@ class SeedResponse(BaseModel):
     seeded: list[CueOut]
     demo_correction_no: str
     demo_cue_no: str
+
+
+class CorrectionTicketOut(BaseModel):
+    """勘误单：开单（open）与签发（issued）两阶段视图。"""
+
+    correction_no: str = Field(..., description="勘误单号，即更正号（幂等键）")
+    cue_no: str = Field(..., description="被勘误的字幕编号")
+    new_text: str = Field(..., description="签发后生效的整句新文本")
+    status: str = Field(..., description="open=待签发；issued=已签发并落库回单")
+    anchored_version_no: int = Field(
+        ..., description="开单时锚定的被替换版本号"
+    )
+    anchored_text: str = Field(..., description="开单时锚定版本的文本（错词所在版本）")
+    check_clock_ms: int = Field(..., description="开单核对水位（播出时钟，毫秒）")
+    checked_intervals: list[ReceiptInterval] = Field(
+        ..., description="开单时已核对的实显区间快照；签发前不会变动"
+    )
+    checked_total_ms: int = Field(..., description="开单已核区间总时长（毫秒）")
+    issued_correction_no: str | None = Field(
+        None, description="签发后对应的更正号（通常与单号相同）"
+    )
+    created_at: str | None = None
+    issued_at: str | None = None
+    # 以下字段仅在 status=issued 时随最终回单一并给出
+    replaced_version_no: int | None = Field(
+        None, description="签发时实际被替换的版本号（被同句另一张单抢先时可能改锚）"
+    )
+    replaced_text: str | None = None
+    new_version_no: int | None = None
+    displayed_intervals: list[ReceiptInterval] | None = Field(
+        None, description="最终回单区间（已核区间 + 核对期间新增实显）"
+    )
+    displayed_total_ms: int | None = None
+    clock_ms_at_issue: int | None = None
+    masked_at_issue: bool | None = None

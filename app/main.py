@@ -20,6 +20,7 @@ from .schemas import (
     AdvanceRequest,
     AdvanceResponse,
     CorrectionRequest,
+    CorrectionTicketOut,
     CueCreate,
     CueOut,
     MaskResponse,
@@ -49,6 +50,13 @@ API_DESCRIPTION = """
 - 更正与回单在同一事务保存；同一 `correction_no` 重报同一请求返回原回单
   （响应 `replayed=true`，并带 `X-Idempotent-Replay: 1` 头）；
   同号不同内容返回 409。
+- **开单 / 签发两阶段**（直播越久、旧记录越多时的优化路径）：
+  `POST /api/corrections/tickets` 开单时只核对“这句被替换版本可能上屏”的时段
+  （范围引擎只读该句版本窗口、字幕区间与遮屏行，跳过逐次推进记录和其他字幕历史），
+  核对期间控场照常推进、遮屏、恢复；`POST /api/corrections/tickets/{no}/issue`
+  签发时纳入核对期间新增的实显区间——期间只有推进/遮屏/恢复则已核区间直接沿用；
+  同句有另一张单先落库则按签发时实际被替换的版本开单。
+- 原 `POST /api/corrections` 一次性勘误保留，回单格式与同号重报规则不变。
 
 ## /docs 演示路径
 
@@ -226,6 +234,52 @@ def timeline() -> dict:
 
 
 # ---------------- 更正与回单 ----------------
+
+
+@app.post(
+    "/api/corrections/tickets",
+    response_model=CorrectionTicketOut,
+    status_code=201,
+    tags=["勘误与回单"],
+    summary="开勘误单：只核本句被替换版本可能上屏的时段（核对期间控场照常）",
+)
+def open_correction_ticket(req: CorrectionRequest) -> dict:
+    return service.open_correction_ticket(req)
+
+
+@app.get(
+    "/api/corrections/tickets",
+    response_model=list[CorrectionTicketOut],
+    tags=["勘误与回单"],
+    summary="列出全部勘误单（含待签发与已签发）",
+)
+def list_correction_tickets() -> list[dict]:
+    return service.list_correction_tickets()
+
+
+@app.get(
+    "/api/corrections/tickets/{correction_no}",
+    response_model=CorrectionTicketOut,
+    tags=["勘误与回单"],
+    summary="按单号查询勘误单状态与已核区间",
+)
+def get_correction_ticket(correction_no: str) -> dict:
+    return service.get_correction_ticket(correction_no)
+
+
+@app.post(
+    "/api/corrections/tickets/{correction_no}/issue",
+    response_model=Receipt,
+    status_code=201,
+    tags=["勘误与回单"],
+    summary="签发勘误单：纳入核对期间新增实显，改词与回单同事务落库",
+)
+def issue_correction_ticket(correction_no: str, response: Response) -> dict:
+    receipt = service.issue_correction_ticket(correction_no)
+    if receipt.get("replayed"):
+        response.status_code = 200
+        response.headers["X-Idempotent-Replay"] = "1"
+    return receipt
 
 
 @app.post(

@@ -93,11 +93,34 @@ CREATE TABLE IF NOT EXISTS receipt_interval (
     UNIQUE (correction_no, ordinal)
 );
 
+-- 勘误单（开单/签发两阶段）：开单时只核对被替换版本“可能上屏”的时段，
+-- 核对期间控场照常推进/遮屏/恢复；签发时再纳入核对期间新增的实显区间。
+-- 对旧库为纯增量表：CREATE TABLE IF NOT EXISTS 自动补齐，旧数据原样可用。
+CREATE TABLE IF NOT EXISTS correction_ticket (
+    correction_no       TEXT PRIMARY KEY,              -- 更正号（与 correction 共用幂等键域）
+    cue_no              TEXT NOT NULL,
+    new_text            TEXT NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'open',  -- open=待签发 issued=已签发
+    -- 开单时刻锚定的“被替换版本”；期间同句若有另一张单先落库，签发时改锚实际版本
+    cue_id              INTEGER NOT NULL REFERENCES cue(id),
+    anchored_version_no INTEGER NOT NULL,
+    anchored_text       TEXT NOT NULL,
+    -- 开单时已核对到的时钟（事件序水位）；已核区间整体冻结，期间只有推进/遮屏/恢复时直接沿用
+    check_clock_ms      INTEGER NOT NULL,
+    check_seq           INTEGER NOT NULL,
+    checked_intervals   TEXT NOT NULL,                 -- 开单核对结果 JSON：[{"start_ms","end_ms"}]
+    checked_total_ms    INTEGER NOT NULL DEFAULT 0,
+    issued_correction_no TEXT,                         -- 签发后落库的更正号（通常与单号相同）
+    created_at          TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    issued_at           TEXT
+);
+
 CREATE INDEX IF NOT EXISTS idx_cue_interval       ON cue(start_ms, end_ms);
 CREATE INDEX IF NOT EXISTS idx_version_cue        ON cue_version(cue_id, version_no);
 CREATE INDEX IF NOT EXISTS idx_op_seq             ON op_event(seq);
 CREATE INDEX IF NOT EXISTS idx_mask_open          ON mask_interval(end_ms);
 CREATE INDEX IF NOT EXISTS idx_receipt_correction ON receipt_interval(correction_no, ordinal);
+CREATE INDEX IF NOT EXISTS idx_ticket_status      ON correction_ticket(status);
 """
 
 
@@ -141,6 +164,7 @@ def reset_database() -> None:
             conn.execute("PRAGMA foreign_keys = OFF")
             for table in (
                 "receipt_interval",
+                "correction_ticket",
                 "correction",
                 "mask_interval",
                 "op_event",

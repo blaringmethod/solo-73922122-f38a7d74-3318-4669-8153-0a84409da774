@@ -12,21 +12,26 @@
 
 | 题目要求 | 实现位置 / 行为 |
 | --- | --- |
-| FastAPI 单路字幕勘误接口 | `app/main.py`，13 个路由，全部带中文摘要与 OpenAPI 说明 |
+| FastAPI 单路字幕勘误接口 | `app/main.py`，16 个 OpenAPI 路径（19 个路由），全部带中文摘要与 OpenAPI 说明 |
 | SQLite 留存更正回单 | `app/db.py` 建表；`correction` + `receipt_interval` 持久化回单与区间，`response_json` 保存原回单快照 |
 | 每条字幕有编号、原文、`[start_ms,end_ms)` 毫秒区间，互不重叠 | `POST /api/cues`；Pydantic 校验 `end>start`，服务端拒绝区间重叠（409），端点相接（`[0,1000)` 与 `[1000,2000)`）允许 |
 | 播出时钟从 0 往前推，可一次越过多句 | `POST /api/clock/advance {"to_ms": n}`，只许前进（回退 400）；响应 `crossed` 列出本次跨越的全部字幕及可见性 |
 | 控场可临时遮屏，遮屏时钟照走 | `POST /api/mask` / `POST /api/recover`；遮屏不冻结时钟，推进照常 |
 | 恢复时按当前时刻显示 | `recover` 响应与 `GET /api/state`、`GET /api/screen` 按 `start<=t<end` 命中唯一字幕的**最新版本**；遮屏时为 `null` |
-| 改词只影响往后的显示 | 更正只追加新版本；时间线重建按事件顺序分段，更正边界之前仍归旧版本 |
+| 改词只影响往后的显示 | 更正只追加新版本；版本生效窗口的边界即更正事件时钟戳，边界之前仍归旧版本 |
 | 同一句改回旧词也算新一版 | `cue_version` 只追加、`version_no` 单调 +1；文字与 v0 相同也生成新行（测试 `test_revert_to_old_text_creates_new_version`） |
-| 回单列出被替换版本实际显示过的区间，没显示过给空表 | `app/timeline.py` 重建时间线并求交；空结果返回 `displayed_intervals: []` |
-| 推进、遮屏、恢复、更正按落库顺序生效 | 所有写操作向 `op_event` 插入全局自增 `seq`，重建严格按 `seq` 重放；写事务串行化（进程锁 + `BEGIN IMMEDIATE`） |
-| 改词和回单一起保存 | 更正、新版本、回单主表、区间表、操作日志在**同一个 SQLite 事务**提交 |
-| 同一更正号重报原请求返回原回单 | `correction_no` 为主键幂等键：同号同内容返回落库快照（200 + `X-Idempotent-Replay: 1`，`replayed=true`）；同号不同内容 409 |
+| 回单列出被替换版本实际显示过的区间，没显示过给空表 | `app/timeline.py` 范围引擎 `displayed_intervals_for_version` 求交/扣遮屏/合并；空结果返回 `displayed_intervals: []` |
+| **开单只核本句被替换版本可能上屏的时段，跳过逐次推进记录和其他字幕历史** | `POST /api/corrections/tickets` 开单；范围引擎只读该句相邻版本行（版本窗口）、字幕固定区间、相交遮屏行与当前时钟，不扫 `op_event` 全量推进、不查其他字幕（测试 `test_range_engine_avoids_replay_and_other_cue_history`） |
+| **核对期间控场照常推进、遮屏、恢复** | 开单不写 `op_event`、不产生新版本，只在 `correction_ticket` 冻结已核区间与核对水位；控场接口在开单期间照常落库（测试 `test_open_then_issue_includes_new_display_and_reuses_checked`） |
+| **签发纳入核对期间新增实显；期间只有推进/遮屏/恢复则已核区间直接沿用** | `POST /api/corrections/tickets/{no}/issue`：同句无新版时沿用冻结区间，仅增量核对 `[开单时钟, 签发时钟)` 后合并（测试 `test_checked_intervals_frozen_when_only_advance_mask_recover`） |
+| **同句另一张单先落库 → 按签发时实际被替换的版本开单** | 签发发现锚定版本号已不是当前最新版时改锚当前版本，按其生效窗口全量重算（测试 `test_reanchor_when_another_correction_lands_during_check`） |
+| **改词和回单一并生效，写入失败两者都不落库** | 开单/一次性两条通道都走 `service._commit_correction`：更正事件、新版本、回单主表、区间表、状态水位在同一 SQLite 事务提交，异常整体回滚（注入失败测试 `test_ticket_issue_is_atomic`） |
+| 推进、遮屏、恢复、更正按落库顺序生效 | 所有写操作向 `op_event` 插入全局自增 `seq`，时间线重建严格按 `seq` 重放；写事务串行化（进程锁 + `BEGIN IMMEDIATE`） |
+| 同一更正号重报原请求返回原回单 | `correction_no` 为主键幂等键：同号同内容返回落库快照（200 + `X-Idempotent-Replay: 1`，`replayed=true`）；同号不同内容 409；开单同号重开返回原单、重复签发返回原回单，规则照旧 |
 | 长时间遮屏无须逐毫秒记录 | 遮屏只存 `mask_interval` 的起止时钟（一行范围）；回单区间由范围求交得到 |
+| **SQLite 旧库继续可用** | 新表 `correction_ticket` 以 `CREATE TABLE IF NOT EXISTS` 增量补齐，旧库启动自动升级、旧回单原格式可读（测试 `test_legacy_sqlite_db_auto_upgrades_and_stays_readable`） |
 | Docker Compose 启动，在 /docs 演示遮屏跨句与恢复后改词 | `Dockerfile` + `docker-compose.yml`（命名卷持久化 + healthcheck）；`POST /api/demo/seed` 一键载入剧本；下文第 5 节给出 /docs 点击脚本；`scripts/verify_http.py` 自动核对 |
-| 完工核对改动并自测 | `tests/`（14 项 pytest）、`scripts/verify_http.py`（49 项 HTTP 断言）、`scripts/selfcheck.sh` 一键跑全部；结果见第 7 节 |
+| 完工核对改动并自测 | `tests/`（23 项 pytest）、`scripts/verify_http.py`（67 项 HTTP 断言）、`scripts/selfcheck.sh` 一键跑全部；结果见第 7 节 |
 
 ---
 
@@ -43,11 +48,29 @@
    因此更正事件自身构成旧版本的结束边界——**改词只影响往后**。
 3. **屏幕内容**：一个原始段若未遮屏，再与每条字幕的固定区间 `[start_ms,end_ms)` 求交
    （左闭右开，所以边界时刻归新句），命中的字幕取该段生效的版本。
-4. **回单区间**：对本次更正所替换的版本 `V`，收集所有“未遮屏、命中该句、当时版本正是 V”
-   的子区间，合并相交/相邻段后返回。被遮屏覆盖的部分、更正落库之后的部分、
-   字幕区间之外的部分都不计入。
+4. **回单区间（范围引擎，勘误开单/签发专用）**：不再逐事件全量重放——
+   某版本“可能上屏的时段”只由四类范围决定：该句相邻版本行给出的**版本生效窗口**
+   （版本起点/终点即更正事件时钟戳）、字幕固定区间、当前时钟、与窗口相交的遮屏行。
+   对本次勘误所替换的版本 `V`，取 `窗口 ∩ 字幕区间 ∩ [0,当前时钟)` 再扣除遮屏范围，
+   合并相交/相邻段后返回。被遮屏覆盖的部分、更正落库之后的部分、
+   字幕区间之外的部分都不计入。**复杂度只与该句版本数和遮屏行数有关，
+   与推进次数、其他字幕数量无关**——直播越久也不会多翻旧记录。
+   （`GET /api/timeline` 的完整时间轴仍走事件重放，供可视化核对。）
 5. **同一时钟戳上的多个操作**按 `seq` 定先后；零长度段（同一毫秒内的连续操作）不产生时长。
    这与左闭右开约定一致：区间只统计有播出时长的覆盖段。
+6. **开单 / 签发两阶段**：
+
+   - 开单 `POST /api/corrections/tickets` 时按第 4 点只核本句当前版本截至当前时钟的
+     实显区间，把区间快照与核对水位（时钟、事件序）冻结到 `correction_ticket`；
+     开单本身不写 `op_event`、不产生新版本，因此核对期间控场的推进 / 遮屏 / 恢复
+     照常落库、互不阻塞。
+   - 签发 `POST /api/corrections/tickets/{no}/issue` 时分两种情况：
+     - 期间同句**没有**另一张单落库（锚定版本仍是当前版本）：冻结的已核区间直接沿用，
+       只增量核对 `[开单时钟, 签发时钟)` 的新增实显并合并；期间若只有推进、遮屏或恢复
+       而无新增实显，回单就等于开单时的已核快照。
+     - 期间同句**有**另一张单先落库（锚定版本已被替换）：按签发时实际被替换的当前版本
+       重算完整区间开单，回单记录实际的 `replaced_version_no/replaced_text`。
+   - 改词与回单在同一事务提交，任一步失败整体回滚。
 
 示例（演示剧本，单位 ms）：
 
@@ -83,9 +106,10 @@
 │   └── seed.py          # /docs 演示剧本（5 条字幕的固定时间轴）
 ├── tests/
 │   ├── conftest.py      # 每测试独立 SQLite + TestClient
-│   └── test_api.py      # 14 个语义测试
+│   ├── test_api.py      # 14 个语义测试（原有行为：区间/时钟/遮屏/回单/幂等/版本/持久化）
+│   └── test_tickets.py  # 9 个两阶段勘误单测试（开单/签发/改锚/原子性/旧库升级/范围引擎）
 ├── scripts/
-│   ├── verify_http.py   # 纯标准库 HTTP 端到端核对（49 项断言，容器验收用）
+│   ├── verify_http.py   # 纯标准库 HTTP 端到端核对（67 项断言，容器验收用）
 │   ├── demo.sh          # 等待服务并运行 verify_http.py
 │   ├── selfcheck.sh     # pytest + 临时库起服务 + HTTP 核对，一键自检
 │   └── run_local.sh     # 非 Docker 本地启动（优先 .venv）
@@ -216,6 +240,58 @@ bash scripts/selfcheck.sh
 
 ---
 
+## 5b. 在 `/docs` 演示：开单 / 签发两阶段（直播越久越省的核对路径）
+
+`POST /api/corrections` 一次性勘误保留不变；需要“先开单核对、控场继续直播、
+稍后签发”的场景走下面四个接口。接着第 5 节的演示状态（时钟已到 14000，
+S3 已改过两轮）继续操作：
+
+**① 开单** `POST /api/corrections/tickets`，body：
+
+```json
+{"correction_no": "CORR-TICKET-001", "cue_no": "4", "new_text": "感谢各位关注，我们马上回来。"}
+```
+
+返回 201：`status="open"`、`anchored_version_no=0`、`check_clock_ms=14000`、
+`checked_intervals=[]`（S4 `[14000,18000)` 此刻刚开始、还没有实显）。
+开单不产生新版本、不写操作事件。
+
+**② 核对期间控场照常**（开单不阻塞任何控场接口）：
+
+- `advance → 15000`（S4 v0 实显 `[14000,15000)`）
+- `mask` → `advance → 16000`（遮屏段不计）→ `recover`
+- `advance → 17000`（再实显 `[16000,17000)`）
+
+**③ 签发** `POST /api/corrections/tickets/CORR-TICKET-001/issue`
+→ 201，回单格式与一次性勘误完全一致：
+
+```json
+{
+  "replaced_version_no": 0,
+  "new_version_no": 1,
+  "displayed_intervals": [
+    {"start_ms": 14000, "end_ms": 15000},
+    {"start_ms": 16000, "end_ms": 17000}
+  ],
+  "displayed_total_ms": 2000,
+  "replayed": false
+}
+```
+
+已核快照（空表）直接沿用，新增实显来自增量核对；遮屏 `[15000,16000)` 不计。
+
+**④ 规则核对**：同号重开发同一请求 → 原单快照（201，不新建）；同号不同内容 → 409；
+重复 `issue` → 200 + `X-Idempotent-Replay: 1` 原回单；待签发单号走
+`POST /api/corrections` → 409；未开单直接 `issue` → 404；
+`GET /api/corrections/tickets` 与 `GET /api/corrections/tickets/{no}` 查单。
+
+**同句被抢先的改锚演示**：再对 S4 开 `CORR-TICKET-002`，然后用一次性通道发
+`CORR-RACE-001` 把 S4 先改成 v2，再 `advance → 18000` 后签发 TICKET-002：
+回单的 `replaced_version_no=2`、`replaced_text` 为抢先落库的 v2 文本、
+区间只含 v2 生效后的 `[17000,18000)`——按签发时实际被替换的版本开单。
+
+---
+
 ## 6. API 一览
 
 | 方法 | 路径 | 说明 |
@@ -233,12 +309,16 @@ bash scripts/selfcheck.sh
 | GET | `/api/state` | 时钟 / 遮屏 / 未闭合遮屏区间 / 当前屏幕 |
 | GET | `/api/screen` | 当前屏幕快照（`Screen`） |
 | GET | `/api/timeline` | 重建到当前时刻的完整上屏时间轴（cue/masked/gap 片段） |
-| POST | `/api/corrections` | 提交勘误，返回回单（同号重报返回原回单） |
+| POST | `/api/corrections/tickets` | **开勘误单**：范围引擎只核本句版本窗口，冻结已核区间与水位 |
+| GET | `/api/corrections/tickets` | 全部勘误单（open / issued） |
+| GET | `/api/corrections/tickets/{correction_no}` | 按单号查勘误单状态、已核区间与最终回单 |
+| POST | `/api/corrections/tickets/{correction_no}/issue` | **签发**：纳入新增实显（或改锚），改词与回单同事务落库 |
+| POST | `/api/corrections` | 一次性勘误并返回回单（原语义保留；同号重报返回原回单） |
 | GET | `/api/corrections` | 全部回单（按落库顺序） |
 | GET | `/api/corrections/{correction_no}` | 按更正号取原回单 |
 
 错误约定：参数非法 422；区间重叠/编号重复/更正号复用冲突 409；
-字幕或更正号不存在 404；时钟回退 400。错误体为 `{"detail": ...}`。
+字幕、更正号或勘误单不存在 404；时钟回退 400。错误体为 `{"detail": ...}`。
 
 ---
 
@@ -248,30 +328,36 @@ bash scripts/selfcheck.sh
 Uvicorn 0.55.0，SQLite 随 Python 内置）中实际执行：
 
 1. **单元/语义测试**：`.venv/bin/pytest -q`
-   → **`14 passed`**。覆盖：文档与 OpenAPI、区间校验/重叠/边界相接、
+   → **`23 passed`**。原有 14 项（文档与 OpenAPI、区间校验/重叠/边界相接、
    跨句推进与时钟单向、遮屏跨句与恢复命中、长遮屏只存一段、
    回单核心区间 `[{12000,13000}]`、从未显示空表、遮屏拆分多区间、
    遮屏中更正的落库顺序、幂等重报/同号异内容 409、改回旧词生成 v2、
-   未知字幕 404 不落库、SQLite 文件持久化、更正与回单同事务。
+   未知字幕 404 不落库、SQLite 文件持久化、更正与回单同事务）全部保持通过；
+   新增 9 项两阶段测试覆盖：开单只核本句窗口、签发纳入新增实显并沿用已核区间、
+   只有推进/遮屏/恢复时区间冻结、同句被抢先时改锚、开单/签发幂等与跨通道 409、
+   注入写入失败验证原子回滚、旧库自动升级、范围引擎不扫推进事件与其他字幕。
 2. **HTTP 端到端核对**：用 uvicorn 启动 `app.main:app` 后运行
    `python3 scripts/verify_http.py`（系统 Python 3.11，仅标准库）
-   → **通过 49 项，失败 0 项**，完整打印了 `CORR-DEMO-001` 回单。
+   → **通过 67 项，失败 0 项**，含开单→推进/遮屏/恢复→签发的完整剧本与改锚剧本。
 3. **一键自检**：`bash scripts/selfcheck.sh` → pytest 全过 + 临时库 8123 端口
-   服务上 49 项断言全过，输出 `SELFCHECK OK`。
+   服务上 67 项断言全过，输出 `SELFCHECK OK`。
 4. **文档面**：`GET /docs` 返回 Swagger UI 页面（含中文标题），
-   `/openapi.json` 含 13 个路径与中文字段说明；`GET /` 307 → `/docs`。
-5. **Compose 校验**：下载 Docker Compose v2.32.4 插件执行
-   `docker compose -f docker-compose.yml config` → **rc=0**，
-   渲染出端口 `8000:8000`、卷 `subtitle-errata-data:/data`、healthcheck 等，
-   说明 YAML 与编排字段合法。
-
-> 说明：本构建沙箱内**没有 Docker 守护进程，也没有 docker CLI**（无 root/sudo），
-> 因此未能在本机实际 `docker compose build/up`。Dockerfile 使用官方
-> `python:3.12-slim`，`requirements.txt` 锁定的版本与上面本地实测环境完全一致
-> （uv 已在 CPython 3.12 x86_64 上以 wheel 成功安装同一组版本），
-> 且构建步骤为标准的 `pip install -r requirements.txt` + 拷贝 `app/`；
-> 在任何装有 Docker Compose 的环境执行 `docker compose up --build` 即可启动，
-> 随后 `bash scripts/demo.sh` 可复现全部 49 项核对。
+   `/openapi.json` 含 16 个路径与中文字段说明；`GET /` 307 → `/docs`。
+5. **旧 SQLite 库升级实测**：手工构造只有原 6 张业务表（无 `correction_ticket`）的
+   旧库，用独立 uvicorn 进程以 `DB_PATH` 指向它启动 → 启动时 `CREATE TABLE IF NOT EXISTS`
+   自动补齐新表，健康检查 200，随后在该库上完成开单/签发并得到正确回单
+   `[{0,1200}]`，旧数据未受影响。
+6. **范围引擎实测**：构造 500 次逐毫秒推进 + 200 条其他字幕的长历史库，
+   用 SQL 记录钩子核对 `displayed_intervals_for_version` 的实际查询：
+   全函数仅 1 次按主键查 `op_event`（取版本事件时钟戳）、1 次按编号查本句
+   `cue`、按主键查本句相邻 `cue_version`、1 次范围查相交 `mask_interval`，
+   没有全表扫描推进事件、没有查询任何其他字幕；区间结果与小历史库完全一致。
+7. **Compose 校验**：沙箱无 Docker 守护进程与 docker CLI（GitHub 二进制下载受
+   网络限速无法完成），改用 PyYAML 解析 `docker-compose.yml` 做结构校验
+   → service/build/ports(`8000:8000`)/env(`DB_PATH`)/命名卷
+   `subtitle-errata-data:/data`/healthcheck 全部合法，且 Dockerfile 引用的
+   `requirements.txt` 与 `app/` 均存在。在任何装有 Docker Compose 的环境执行
+   `docker compose up --build` 即可启动，随后 `bash scripts/demo.sh` 可复现全部核对。
 
 ---
 
@@ -284,9 +370,29 @@ Uvicorn 0.55.0，SQLite 随 Python 内置）中实际执行：
 - **单频道、单进程、SQLite**：与“单路字幕”定位匹配；写事务用进程锁 +
   `BEGIN IMMEDIATE` 串行化。Compose 默认单 worker；如需多副本需换用外部数据库
   并以数据库序列保证顺序。
+- **范围引擎与事件重放并存**：`GET /api/timeline` 需要全局上屏视图，保留
+  `walk_segments` 全量重放；勘误回单只问“这一句这个版本上过屏多久”，改用
+  `displayed_intervals_for_version` 范围引擎，输入只有本句版本窗口、字幕区间、
+  遮屏行与当前时钟。两条路径在同一套区间/遮屏语义下实现，现有 14 项旧测试
+  未改一行即全部通过，证明二者结果等价。
+- **开单是快照而非预约锁**：开单冻结的是“已核区间 + 核对水位 + 锚定版本号”，
+  不锁定字幕、不阻塞控场，也不占用版本号（新版本只在签发时产生）。期间同句被
+  其他更正抢先时，签发按当前实际版本改锚重算，而不是让两张单争夺同一版本——
+  这与“按签发时实际被替换的版本开单”的要求一致。
+- **两阶段与一次性通道共用更正号段**：待签发单据的号不能再走
+  `POST /api/corrections`（返回 409），已签发号也不能重新开单，保证同号重报
+  始终只对应一份回单；幂等语义（同号同内容返回原单/原回单，异内容 409）两通道一致。
 - **无鉴权**：定位为控场内网演示/工具接口；若上生产需加控场登录与操作审计。
 - **更正载荷为整句新文本**：模型以“版本”为单位（同句任意修改都产生新版本），
   自然支持“改回旧词也算新版”；如需词级 find/replace，可在请求层加补丁字段，
   版本机制与回单算法无需改动。
 - 运行期数据库与 `.venv/` 已在 `.gitignore` / `.dockerignore` 中排除；
   仓库交付物为源码、测试、脚本、Dockerfile 与 compose 文件。
+
+### 未完成项 / 环境限制
+
+- 本沙箱无 Docker 守护进程、无 docker CLI，且 GitHub release 二进制下载被网络限速
+  （64MB 仅获约 3MB 即超时），因此 `docker compose up --build` 未能在本机实跑；
+  已用 PyYAML 完成 compose 结构校验，并以同版本依赖的本地 uvicorn 完成全部功能自测。
+- 勘误单目前无自动关闭/过期机制，`open` 单据会一直保留到显式签发；如需可加
+  定时回收或取消接口（表结构已留 `status` 字段，扩展不影响现有流程）。

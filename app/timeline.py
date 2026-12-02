@@ -13,6 +13,23 @@
   求交、剔除遮屏段、合并相邻区间。没求到交集就是空表。
 
 长遮屏只体现为遮屏段的起止范围，不需要逐毫秒记录。
+
+两种入口：
+
+* :func:`walk_segments` / :func:`build_timeline_pieces`：完整事件序重放，
+  供 ``GET /api/timeline`` 重建整条上屏时间轴使用。
+* :func:`displayed_intervals_for_version`：**范围引擎**，勘误开单/签发专用。
+  直播越久、逐次推进事件和其他字幕历史越多，全量重放越贵；范围引擎把
+  “某版本实际显示过的时段”还原为四个范围输入，复杂度只与该句版本数和
+  遮屏行数有关，与推进次数、其他字幕数量无关：
+
+  1. 该句相邻版本行给出的版本生效窗口（版本起点/终点即更正事件时钟戳）；
+  2. 该句固定区间 ``[start_ms, end_ms)`` 与当前播出时钟；
+  3. 与窗口相交的遮屏范围行（开放遮屏按当前窗口上界截断）；
+  4. 可选增量下界 ``since_clock``（签发时只补开单之后的新增实显）。
+
+  它与事件重放在语义上等价：版本窗口边界即更正事件（改词只影响往后），
+  遮屏范围按左闭右开整段扣除，但跳过了逐次推进记录和其他字幕的历史。
 """
 from __future__ import annotations
 
@@ -97,36 +114,113 @@ def merge_intervals(intervals: list[tuple[int, int]]) -> list[dict[str, int]]:
     return [{"start_ms": s, "end_ms": e} for s, e in merged]
 
 
+def _event_clock_ms(conn: sqlite3.Connection, seq: int) -> int:
+    row = conn.execute(
+        "SELECT clock_ms FROM op_event WHERE seq = ?", (seq,)
+    ).fetchone()
+    if row is None:  # 健壮兜底：正常流程下版本 seq 必在 op_event 中
+        return 0
+    return int(row["clock_ms"])
+
+
+def _version_window(
+    conn: sqlite3.Connection, cue: sqlite3.Row, version_no: int
+) -> tuple[int, int | None] | None:
+    """某版本在时钟轴上的生效窗口 ``[lo, hi)``；``hi=None`` 表示至今仍生效。
+
+    只查该句自己的相邻版本行：版本起点是其落库事件的时钟戳，终点是下一版本
+    （即下一次对**同一句**更正）的事件时钟戳。其他字幕的历史与逐次推进事件
+    都不参与——开单核对的只是“这句被替换版本可能上屏的时段”。
+    """
+    ver = conn.execute(
+        "SELECT seq FROM cue_version WHERE cue_id = ? AND version_no = ?",
+        (cue["id"], version_no),
+    ).fetchone()
+    if ver is None:
+        return None
+    lo = _event_clock_ms(conn, int(ver["seq"]))
+    nxt = conn.execute(
+        "SELECT seq FROM cue_version WHERE cue_id = ? AND version_no = ?",
+        (cue["id"], version_no + 1),
+    ).fetchone()
+    hi = _event_clock_ms(conn, int(nxt["seq"])) if nxt is not None else None
+    return lo, hi
+
+
 def displayed_intervals_for_version(
     conn: sqlite3.Connection,
     cue_no: str,
     version_no: int,
-    boundary_seq: int,
+    *,
+    since_clock: int = 0,
+    until_clock: int | None = None,
 ) -> list[dict[str, int]]:
-    """计算某更正回单所需的“被替换版本实际显示过的区间”。
+    """计算某版本“实际显示过”的左闭右开区间（区间引擎，不重放推进事件）。
 
-    ``boundary_seq`` 是本次更正事件的 seq：遍历包含该事件，但它的版本变更
-    在边界段之后才应用，因此边界段仍归属被替换版本。
+    所需输入只有四类，全部按主键/范围索引命中，与直播时长、推进次数、
+    其他字幕的历史无关：
+
+    1. 该句的固定区间 ``[start_ms, end_ms)`` 与当前播出时钟；
+    2. 该句相邻两个版本行给出的版本生效窗口（见 :func:`_version_window`）；
+    3. 与窗口相交的遮屏范围行（长遮屏也只是一行 ``[start,end)``）；
+    4. 可选增量下界 ``since_clock``（签发时只核开单之后的新增实显）。
+
+    与 :func:`walk_segments` 的事件重放在语义上等价：版本窗口边界即更正
+    事件时钟戳（改词只影响往后），遮屏范围按左闭右开整段扣除。
     """
     cue = conn.execute(
-        "SELECT start_ms, end_ms FROM cue WHERE cue_no = ?", (cue_no,)
+        "SELECT id, cue_no, start_ms, end_ms, created_seq FROM cue "
+        "WHERE cue_no = ?",
+        (cue_no,),
     ).fetchone()
     if cue is None:
         return []
 
-    collected: list[tuple[int, int]] = []
-    for seg in walk_segments(conn, boundary_seq):
-        if seg.masked:
-            continue  # 遮屏期间不上屏
-        version = seg.versions.get(cue_no)
-        if version is None or version[0] != version_no:
-            continue
-        lo = max(seg.start_ms, int(cue["start_ms"]))
-        hi = min(seg.end_ms, int(cue["end_ms"]))
-        if lo < hi:
-            collected.append((lo, hi))
+    window = _version_window(conn, cue, version_no)
+    if window is None:
+        return []
+    ver_lo, ver_hi = window
 
-    return merge_intervals(collected)
+    state = conn.execute("SELECT clock_ms FROM runtime_state WHERE id = 1").fetchone()
+    clock_now = int(state["clock_ms"]) if state is not None else 0
+
+    # 窗口上界：版本终点 / 字幕固定终点 / 当前时钟 / 调用方给定上界，取最小。
+    hi = int(cue["end_ms"])
+    if ver_hi is not None:
+        hi = min(hi, ver_hi)
+    if until_clock is not None:
+        hi = min(hi, int(until_clock))
+    hi = min(hi, clock_now)
+    # 窗口下界：版本起点 / 字幕固定起点 / 增量起点，取最大。
+    lo = max(int(cue["start_ms"]), ver_lo, int(since_clock))
+    if hi <= lo:
+        return []
+
+    # 只取与本窗口相交的遮屏行（idx_mask_open 辅助；开放遮屏 end_ms IS NULL）。
+    mask_rows = conn.execute(
+        "SELECT start_ms, end_ms FROM mask_interval "
+        "WHERE start_ms < ? AND (end_ms IS NULL OR end_ms > ?) "
+        "ORDER BY start_ms",
+        (hi, lo),
+    ).fetchall()
+
+    visible: list[list[int]] = [[lo, hi]]
+    for row in mask_rows:
+        m_lo = int(row["start_ms"])
+        # 开放遮屏只可能延续到当前窗口上界，超出部分与本窗口无关。
+        m_hi = hi if row["end_ms"] is None else int(row["end_ms"])
+        remaining: list[list[int]] = []
+        for seg_lo, seg_hi in visible:
+            if m_hi <= seg_lo or m_lo >= seg_hi:
+                remaining.append([seg_lo, seg_hi])  # 遮屏段与本可见段不相交
+                continue
+            if m_lo > seg_lo:
+                remaining.append([seg_lo, m_lo])
+            if m_hi < seg_hi:
+                remaining.append([m_hi, seg_hi])
+        visible = remaining
+
+    return merge_intervals([(a, b) for a, b in visible])
 
 
 def current_screen(

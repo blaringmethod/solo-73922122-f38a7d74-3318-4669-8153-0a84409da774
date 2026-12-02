@@ -298,6 +298,124 @@ def main() -> int:
     status, _, bad = _request(base, "POST", "/api/clock/advance", {"to_ms": 1000})
     check("回退返回 400", status == 400, f"status={status}")
 
+    # 14b. 开单 / 签发两阶段（核对期间控场照常推进、遮屏、恢复）
+    step("14b. 勘误单两阶段：开单只核本句时段，期间控场照常")
+    # 当前时钟 14000；对 S4 [14000,18000) 开单：此刻还没有实显
+    status, _, ticket = _request(
+        base,
+        "POST",
+        "/api/corrections/tickets",
+        {
+            "correction_no": "CORR-TICKET-001",
+            "cue_no": "4",
+            "new_text": "感谢各位关注，我们马上回来。",
+        },
+    )
+    check("开单返回 201 且 status=open", status == 201 and ticket.get("status") == "open",
+          f"status={status} body={ticket}")
+    check("锚定 v0、核对水位 14000、已核区间为空",
+          ticket.get("anchored_version_no") == 0
+          and ticket.get("check_clock_ms") == 14000
+          and ticket.get("checked_intervals") == [],
+          str(ticket))
+    check("开单不产生新版本", len((_request(base, "GET", "/api/cues/4")[2] or {}).get("versions", [])) == 1)
+    # 同号同内容重开 → 原单快照；同号不同内容 → 409
+    status, _, reopen = _request(
+        base, "POST", "/api/corrections/tickets",
+        {"correction_no": "CORR-TICKET-001", "cue_no": "4",
+         "new_text": "感谢各位关注，我们马上回来。"},
+    )
+    check("同号同内容重开返回原单（水位仍 14000）",
+          status == 201 and reopen.get("check_clock_ms") == 14000, str(reopen))
+    status, _, conflict = _request(
+        base, "POST", "/api/corrections/tickets",
+        {"correction_no": "CORR-TICKET-001", "cue_no": "4", "new_text": "冲突文本"},
+    )
+    check("同号不同内容开单 409", status == 409, f"status={status}")
+    # 开着的单占用号段：一次性通道同号 → 409
+    status, _, conflict2 = _request(
+        base, "POST", "/api/corrections",
+        {"correction_no": "CORR-TICKET-001", "cue_no": "4", "new_text": "x"},
+    )
+    check("待签发单号走一次性通道 409", status == 409, f"status={status}")
+
+    # 核对期间：推进（实显）→ 遮屏（不计）→ 恢复（再实显）
+    _request(base, "POST", "/api/clock/advance", {"to_ms": 15000})
+    _request(base, "POST", "/api/mask")
+    _request(base, "POST", "/api/clock/advance", {"to_ms": 16000})
+    _request(base, "POST", "/api/recover")
+    _request(base, "POST", "/api/clock/advance", {"to_ms": 17000})
+
+    # 期间只有推进/遮屏/恢复：开单已核区间（空）沿用，增量得到两段实显
+    status, headers3, treceipt = _request(
+        base, "POST", "/api/corrections/tickets/CORR-TICKET-001/issue"
+    )
+    check("签发返回 201", status == 201, f"status={status} body={treceipt}")
+    check("回单格式不变且被替换 v0 → 新 v1",
+          treceipt.get("replaced_version_no") == 0
+          and treceipt.get("new_version_no") == 1
+          and treceipt.get("replayed") is False, str(treceipt))
+    check("签发区间为 [14000,15000)+[16000,17000)（遮屏 [15000,16000) 不计）",
+          treceipt.get("displayed_intervals") == [
+              {"start_ms": 14000, "end_ms": 15000},
+              {"start_ms": 16000, "end_ms": 17000},
+          ], str(treceipt.get("displayed_intervals")))
+    check("总时长 2000ms", treceipt.get("displayed_total_ms") == 2000)
+    # 同号重复签发 → 原回单（幂等规则照旧）
+    status, headers4, treplay = _request(
+        base, "POST", "/api/corrections/tickets/CORR-TICKET-001/issue"
+    )
+    check("重复签发 200 + X-Idempotent-Replay 且 replayed=true",
+          status == 200
+          and (headers4.get("X-Idempotent-Replay") == "1"
+               or headers4.get("x-idempotent-replay") == "1")
+          and treplay.get("replayed") is True
+          and treplay.get("displayed_intervals") == treceipt.get("displayed_intervals"),
+          str(headers4))
+    status, _, tview = _request(base, "GET", "/api/corrections/tickets/CORR-TICKET-001")
+    check("单据视图 status=issued 且附最终回单区间",
+          status == 200 and tview.get("status") == "issued"
+          and tview.get("displayed_intervals") == treceipt.get("displayed_intervals"),
+          str(tview))
+    # 已签发号再开单 → 409；未开单签发 → 404
+    status, _, _ = _request(
+        base, "POST", "/api/corrections/tickets",
+        {"correction_no": "CORR-TICKET-001", "cue_no": "4", "new_text": "再改"},
+    )
+    check("已签发号再开单 409", status == 409, f"status={status}")
+    status, _, _ = _request(base, "POST", "/api/corrections/tickets/NO-SUCH-TICKET/issue")
+    check("未开单直接签发 404", status == 404, f"status={status}")
+
+    # 14c. 核对期间同句另一张单先落库 → 按签发时实际被替换版本改锚
+    step("14c. 同句另一张单先落库：签发按实际被替换版本开单")
+    _request(base, "POST", "/api/corrections/tickets",
+             {"correction_no": "CORR-TICKET-002", "cue_no": "4", "new_text": "T2 目标文本"})
+    # 另一张单（一次性通道）先把 S4 v1 改成 v2
+    status, _, other = _request(
+        base, "POST", "/api/corrections",
+        {"correction_no": "CORR-RACE-001", "cue_no": "4",
+         "new_text": "抢先落库的 v2 文本"},
+    )
+    check("抢先更正 201，替换 v1 生成 v2",
+          status == 201 and other.get("replaced_version_no") == 1
+          and other.get("new_version_no") == 2, str(other))
+    _request(base, "POST", "/api/clock/advance", {"to_ms": 18000})
+    status, _, t2 = _request(base, "POST", "/api/corrections/tickets/CORR-TICKET-002/issue")
+    check("TICKET-002 签发改锚：实际替换 v2、生成 v3",
+          status == 201 and t2.get("replaced_version_no") == 2
+          and t2.get("replaced_text") == "抢先落库的 v2 文本"
+          and t2.get("new_version_no") == 3, str(t2))
+    check("改锚后区间只统计 v2 生效后的实显 [17000,18000)",
+          t2.get("displayed_intervals") == [{"start_ms": 17000, "end_ms": 18000}],
+          str(t2.get("displayed_intervals")))
+    status, _, ticket_list = _request(base, "GET", "/api/corrections/tickets")
+    check("单据列表含两张单且均已签发",
+          status == 200
+          and [t.get("correction_no") for t in ticket_list]
+          == ["CORR-TICKET-001", "CORR-TICKET-002"]
+          and all(t.get("status") == "issued" for t in ticket_list),
+          str([t.get("status") for t in ticket_list]))
+
     # 15. 时间轴总览与回单列表
     step("15. 时间轴与回单列表核对")
     status, _, tl = _request(base, "GET", "/api/timeline")
@@ -320,10 +438,19 @@ def main() -> int:
             and p["start_ms"] == 13000 and p["end_ms"] == 14000 for p in pieces),
     )
     status, _, receipts = _request(base, "GET", "/api/corrections")
-    check("共 3 张回单且按落库顺序",
-          [r["correction_no"] for r in receipts]
-          == ["CORR-DEMO-001", "CORR-DEMO-002", "CORR-EMPTY-001"],
-          str([r.get("correction_no") for r in receipts]))
+    check(
+        "回单按落库顺序含原有 3 张与新增 3 张",
+        [r["correction_no"] for r in receipts]
+        == [
+            "CORR-DEMO-001",
+            "CORR-DEMO-002",
+            "CORR-EMPTY-001",
+            "CORR-TICKET-001",
+            "CORR-RACE-001",
+            "CORR-TICKET-002",
+        ],
+        str([r.get("correction_no") for r in receipts]),
+    )
 
     print(f"\n{'='*60}")
     print(f"核对完成：通过 {PASS} 项，失败 {FAIL} 项")
